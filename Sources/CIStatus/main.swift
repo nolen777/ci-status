@@ -114,6 +114,10 @@ final class ActionsStatusModel: ObservableObject {
         BranchStatus(branch: "main", runs: runs)
     }
 
+    var pullRequestStatus: PullRequestStatus {
+        PullRequestStatus(runs: runs)
+    }
+
     init() {
         let legacyRepository = UserDefaults.standard.string(forKey: "repository") ?? ProcessInfo.processInfo.environment["GITHUB_REPOSITORY"] ?? ""
         let savedAvailableRepositories = UserDefaults.standard.stringArray(forKey: "availableRepositories") ?? []
@@ -311,6 +315,7 @@ final class StatusMenuController: NSObject {
     private let menu = NSMenu()
     private var statusAnimationTimer: Timer?
     private var statusAnimationPhase: CGFloat = 0
+    private var badgeKinds: [StatusKind] = [.cancelled, .cancelled]
     private var cancellables: Set<AnyCancellable> = []
 
     init(model: ActionsStatusModel) {
@@ -359,6 +364,7 @@ final class StatusMenuController: NSObject {
             addSeparator()
         } else {
             addBranchStatusRow(model.mainStatus)
+            addInfoRow(title: "Pull requests", subtitle: model.pullRequestStatus.subtitle, icon: .status(model.pullRequestStatus.statusKind))
             addSeparator()
             addRunSections()
 
@@ -387,27 +393,19 @@ final class StatusMenuController: NSObject {
             return
         }
 
-        let statusKind = statusKindForStatusItem
+        badgeKinds = statusKindsForStatusItem
         button.title = ""
-        button.image = StatusBarBadgeRenderer.image(for: statusKind, phase: statusAnimationPhase)
-        updateStatusAnimationTimer(for: statusKind)
+        button.image = StatusBarBadgeRenderer.image(for: badgeKinds, phase: statusAnimationPhase)
+        button.toolTip = "Main: \(model.mainStatus.subtitle) | Pull requests: \(model.pullRequestStatus.subtitle)"
+        updateStatusAnimationTimer()
     }
 
-    private var statusKindForStatusItem: StatusKind {
-        switch model.state {
-        case .loading:
-            return .running
-        case .failed:
-            return .failure
-        case .idle where model.runs.isEmpty:
-            return .cancelled
-        case .idle, .loaded:
-            return model.menuStatusKind
-        }
+    private var statusKindsForStatusItem: [StatusKind] {
+        [model.mainStatus.statusKind, model.pullRequestStatus.statusKind]
     }
 
-    private func updateStatusAnimationTimer(for statusKind: StatusKind) {
-        if statusKind.isAnimated {
+    private func updateStatusAnimationTimer() {
+        if badgeKinds.contains(where: \.isAnimated) {
             guard statusAnimationTimer == nil else {
                 return
             }
@@ -417,7 +415,7 @@ final class StatusMenuController: NSObject {
                     guard let self else { return }
                     self.statusAnimationPhase = (self.statusAnimationPhase + (1 / 30)).truncatingRemainder(dividingBy: 1)
                     self.statusItem.button?.image = StatusBarBadgeRenderer.image(
-                        for: self.statusKindForStatusItem,
+                        for: self.badgeKinds,
                         phase: self.statusAnimationPhase
                     )
                 }
@@ -855,6 +853,21 @@ struct StatusBadgeView: View {
 }
 
 enum StatusBarBadgeRenderer {
+    static func image(for statusKinds: [StatusKind], phase: CGFloat) -> NSImage {
+        let badgeWidth: CGFloat = 22
+        let spacing: CGFloat = 4
+        let images = statusKinds.map { image(for: $0, phase: phase) }
+        let width = badgeWidth * CGFloat(images.count) + spacing * CGFloat(max(images.count - 1, 0))
+        let combined = NSImage(size: NSSize(width: width, height: badgeWidth))
+        combined.isTemplate = false
+        combined.lockFocus()
+        for (index, image) in images.enumerated() {
+            image.draw(at: NSPoint(x: CGFloat(index) * (badgeWidth + spacing), y: 0), from: .zero, operation: .sourceOver, fraction: 1)
+        }
+        combined.unlockFocus()
+        return combined
+    }
+
     static func image(for statusKind: StatusKind, phase: CGFloat) -> NSImage {
         let size = NSSize(width: 22, height: 22)
         let image = NSImage(size: size)
@@ -1342,7 +1355,7 @@ struct WorkflowRun: Decodable, Identifiable {
     }
 
     var needsPullRequestState: Bool {
-        statusKind == .failure
+        event == "pull_request" || statusKind == .failure
     }
 
     var pullRequestLookupKey: String {
@@ -1471,6 +1484,46 @@ struct RunSections {
             return "\(run.detail) - previous completed run stopped"
         case .running, .queued:
             return run.detail
+        }
+    }
+}
+
+struct PullRequestStatus {
+    let statusKind: StatusKind
+
+    var subtitle: String {
+        switch statusKind {
+        case .failure:
+            return "Needs attention"
+        case .running:
+            return "Running"
+        case .queued:
+            return "Waiting"
+        case .success:
+            return "Passing"
+        case .cancelled:
+            return "No open PR runs"
+        }
+    }
+
+    init(runs: [WorkflowRun]) {
+        let openBranches = Set(runs
+            .filter { $0.pullRequestState == "open" || ($0.event == "pull_request" && $0.pullRequestState == nil) }
+            .map(\.pullRequestLookupKey))
+        let sections = RunSections(runs: runs.filter {
+            openBranches.contains($0.pullRequestLookupKey) && $0.pullRequestState != "closed"
+        })
+
+        if !sections.unresolvedFailures.isEmpty {
+            statusKind = .failure
+        } else if sections.activeRuns.contains(where: { $0.statusKind == .running }) {
+            statusKind = .running
+        } else if !sections.activeRuns.isEmpty {
+            statusKind = .queued
+        } else if !sections.recentPasses.isEmpty {
+            statusKind = .success
+        } else {
+            statusKind = .cancelled
         }
     }
 }
